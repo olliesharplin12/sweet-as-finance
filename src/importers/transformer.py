@@ -7,7 +7,8 @@ from datetime import datetime
 from abc import ABC, abstractmethod
 
 from ..database.database import DATABASE_FULL_PATH
-from ..util.util import display_currency, print_categories, is_valid_date, get_conversion_rate
+from ..util.util import display_currency, print_categories, get_conversion_rate
+from ..util.allocations import parse_allocation_input
 
 
 CATEGORIES = {
@@ -93,8 +94,9 @@ class BaseTransformer(ABC):
         return return_code
     
     def get_metadata(self, data):
-        print(f"\n{data['transaction_date']} {display_currency(data['amount_nzd'])} | {data['description']} | Enter category and effective date (opt): [\"H\" or \"H 26/04/2026\"]")
-            
+        print(f"\n{data['transaction_date']} {display_currency(data['amount_nzd'])} | {data['description']}")
+        print("Enter category and optional effective date/note: [\"H\" or \"H 26/04/2026 note\"], or split: [\"EO 30, F rest\"]")
+
         return_code = None
         while True:
             user_input = input().strip()
@@ -102,35 +104,33 @@ class BaseTransformer(ABC):
                 return user_input.upper(), None
 
             try:
-                parts = [p.strip() for p in user_input.split(' ')]
-                if len(parts) < 1 or parts[0].upper() not in CATEGORIES:
-                    raise ValueError("Please enter either just a category (e.g. \"H\") or a category followed by an effective date (e.g. \"H 26/04/2026\").")
-    
-                data['category'] = CATEGORIES[parts[0].upper()]
-
-                if len(parts) >= 2 and parts[1].lower() != "-":
-                    if is_valid_date(parts[1]):
-                        data['effective_date'] = datetime.strptime(parts[1], '%d/%m/%Y').strftime('%Y-%m-%d')
-                    else:
-                        raise ValueError("Please enter a valid date in the format DD/MM/YYYY.")
-                else:
-                    data['effective_date'] = data['transaction_date']
-                
-                if len(parts) >= 3:
-                    data['custom_note'] = " ".join(parts[2:])
+                data['allocations'] = parse_allocation_input(
+                    user_input, data['amount_nzd'], data['transaction_date'], CATEGORIES
+                )
                 break
-            except Exception as e:
+            except ValueError as e:
                 print(f"Invalid input: {e}")
-        
+
         return return_code, data
 
 
     def insert_into_unified(self, conn, data):
         cursor = conn.cursor()
+        data = dict(data)
+        allocations = data.pop('allocations')
         columns = ', '.join(data.keys())
         placeholders = ', '.join(['?'] * len(data))
         sql = f"INSERT INTO transactions ({columns}) VALUES ({placeholders})"
         cursor.execute(sql, list(data.values()))
+        transaction_id = cursor.lastrowid
+
+        cursor.executemany(
+            """
+            INSERT INTO allocations (transaction_id, origin, kind, category, amount_nzd, effective_date, note)
+            VALUES (?, 'bank', 'own', ?, ?, ?, ?)
+            """,
+            [(transaction_id, a['category'], a['amount_nzd'], a['effective_date'], a['note']) for a in allocations]
+        )
 
 # --- Concrete Implementations ---
 

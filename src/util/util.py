@@ -36,4 +36,4 @@ def get_conversion_rate(source_currency, target_currency, date):
     data = response.json()
     
     # The API returns rates in a dictionary: {"amount": 10.0, "base": "USD", "date": "...", "rates": {"EUR": 9.21}}
-    return round(data['rates'][target_currency.upper()], 2)
+    return data['rates'][target_currency.upper()]
