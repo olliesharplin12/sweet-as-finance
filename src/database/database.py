@@ -87,32 +87,55 @@ def setup_database(db_path=DATABASE_FULL_PATH):
         )
     ''')
 
-    # 5. ALLOCATIONS: what a payment was actually for. A transaction can be split
+    # 5. SHARED EXPENSES: expenses split with other people (via any cost-sharing app), entered manually.
+    # Not tied to a bank transaction; your share becomes 'own' allocations (spending).
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS shared_expenses (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            expense_date DATE NOT NULL,
+            description TEXT NOT NULL,
+            platform TEXT,                 -- App or group the expense is tracked in
+            total_cost_nzd REAL NOT NULL,  -- Full cost of the expense
+            paid_by TEXT NOT NULL,         -- 'me' or the payer's name
+            my_share_nzd REAL NOT NULL,
+            participants TEXT,             -- Free text, who the cost was shared with
+            note TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+
+    # 6. ALLOCATIONS: what a payment was actually for. A bank transaction can be split
     # across several categories; amounts of a transaction's allocations sum to its amount.
-    # Rows not backed by a bank transaction (e.g. manual Splitwise entries) have a NULL transaction_id.
+    # Allocations belong to exactly one of a bank transaction or a shared expense (enforced by the CHECK).
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS allocations (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             transaction_id INTEGER REFERENCES transactions(id),
-            splitwise_expense_id INTEGER,  -- Reserved for manual Splitwise entries
-            origin TEXT NOT NULL DEFAULT 'bank',  -- 'bank' | 'splitwise'
-            kind TEXT NOT NULL DEFAULT 'own',     -- 'own' | 'receivable' | 'settlement'
-            category TEXT NOT NULL,
-            amount_nzd REAL NOT NULL,      -- Signed, same sign as the parent transaction
+            shared_expense_id INTEGER REFERENCES shared_expenses(id),
+            category TEXT NOT NULL,        -- 'Shared Expense' marks bank money moved for shared expenses (not spending)
+            amount_nzd REAL NOT NULL,      -- Signed, negative = spending
             effective_date DATE NOT NULL,  -- Your "Date of Use" (for accrual)
-            note TEXT
+            note TEXT,
+            CHECK ((transaction_id IS NULL) <> (shared_expense_id IS NULL))
         )
     ''')
     cursor.execute('CREATE INDEX IF NOT EXISTS ix_allocations_transaction_id ON allocations(transaction_id)')
+    cursor.execute('CREATE INDEX IF NOT EXISTS ix_allocations_shared_expense_id ON allocations(shared_expense_id)')
     cursor.execute('CREATE INDEX IF NOT EXISTS ix_allocations_effective_date ON allocations(effective_date)')
     cursor.execute('CREATE INDEX IF NOT EXISTS ix_allocations_category ON allocations(category)')
 
+    # Your actual spending: bank allocations and shared expense shares, excluding money moved for shared expenses
+    # (keep the category name in sync with SHARED_CATEGORY in util/categories.py)
     cursor.execute('''
         CREATE VIEW IF NOT EXISTS v_spend AS
-        SELECT a.*, t.source, t.description, t.transaction_date
+        SELECT a.*,
+               t.source,
+               COALESCE(t.description, s.description) AS description,
+               COALESCE(t.transaction_date, s.expense_date) AS transaction_date
         FROM allocations a
         LEFT JOIN transactions t ON t.id = a.transaction_id
-        WHERE a.kind = 'own'
+        LEFT JOIN shared_expenses s ON s.id = a.shared_expense_id
+        WHERE a.category <> 'Shared Expense'
     ''')
 
     conn.commit()

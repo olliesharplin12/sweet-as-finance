@@ -3,8 +3,11 @@ import sqlite3
 import tempfile
 import unittest
 
+import pandas as pd
+
 from src.database.database import setup_database
-from src.importers.transformer import CATEGORIES, ANZDebitTransformer
+from src.importers.transformer import CATEGORIES, ANZDebitTransformer, WiseTransformer
+from src.shared_expenses.shared_expenses import add_shared_expense
 from src.util.allocations import parse_allocation_input
 
 
@@ -77,6 +80,69 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(conn.execute("SELECT category, amount_nzd FROM allocations ORDER BY id").fetchall(),
                          [('Eat Out', -30.0), ('Food', -70.0)])
         self.assertEqual(conn.execute("SELECT SUM(amount_nzd) FROM v_spend").fetchone()[0], -100.0)
+        conn.close()
+
+    def test_allocation_must_belong_to_exactly_one_parent(self):
+        setup_database(self.path)
+        conn = sqlite3.connect(self.path)
+        conn.execute("INSERT INTO transactions (source, row_hash, amount_nzd, transaction_date) VALUES ('WISE', 'h', -1, '2026-04-01')")
+        conn.execute("INSERT INTO shared_expenses (expense_date, description, total_cost_nzd, paid_by, my_share_nzd) VALUES ('2026-04-01', 'x', 2, 'me', 1)")
+        insert = ("INSERT INTO allocations (transaction_id, shared_expense_id, category, amount_nzd, effective_date) "
+                  "VALUES (?, ?, 'Food', -1, '2026-04-01')")
+        for args in [(None, None), (1, 1)]:
+            with self.subTest(args=args), self.assertRaises(sqlite3.IntegrityError):
+                conn.execute(insert, args)
+        conn.execute(insert, (1, None))
+        conn.execute(insert, (None, 1))
+        conn.close()
+
+    def test_wise_out_amount_includes_source_fee(self):
+        row = {'direction': 'OUT', 'status': 'COMPLETED', 'wise_id': 'TRANSFER-1', 'created_on': '2026-04-03 13:07:47',
+               'source_amount_after_fees': 88.02, 'source_fee_amount': 0.88, 'source_fee_currency': 'NZD',
+               'source_currency': 'NZD', 'target_currency': 'NPR', 'target_name': 'Sam', 'source_name': 'Me',
+               'reference': None, 'row_hash': 'h'}
+        data = WiseTransformer().transform_row(pd.Series(row))
+        self.assertAlmostEqual(data['amount_nzd'], -88.90)
+        row['source_fee_amount'] = float('nan')
+        self.assertAlmostEqual(WiseTransformer().transform_row(pd.Series(row))['amount_nzd'], -88.02)
+
+    def test_shared_category_on_bank_transaction_is_excluded_from_spend(self):
+        setup_database(self.path)
+        conn = sqlite3.connect(self.path)
+        data = {
+            'source': 'ANZ_DEBIT', 'row_hash': 'h', 'amount_nzd': -100.0,
+            'transaction_date': '2026-04-02', 'description': 'x', 'raw_json': '{}',
+            'allocations': parse("SHR"),
+        }
+        ANZDebitTransformer().insert_into_unified(conn, data)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM allocations").fetchone()[0], 1)
+        self.assertIsNone(conn.execute("SELECT SUM(amount_nzd) FROM v_spend").fetchone()[0])
+        conn.close()
+
+    def test_add_shared_expense_records_expense_and_own_share(self):
+        setup_database(self.path)
+        conn = sqlite3.connect(self.path)
+        expense = {
+            'expense_date': '2026-04-02', 'description': 'Dinner', 'platform': 'App', 'total_cost': 100.0,
+            'paid_by': 'me', 'my_share': 40.0, 'participants': 'Sam', 'note': None,
+        }
+        add_shared_expense(conn, expense, "EO 25, F rest")
+        rows = conn.execute("SELECT shared_expense_id, category, amount_nzd, transaction_id FROM allocations ORDER BY id").fetchall()
+        self.assertEqual(rows, [(1, 'Eat Out', -25.0, None), (1, 'Food', -15.0, None)])
+        self.assertEqual(conn.execute("SELECT SUM(amount_nzd), MIN(description) FROM v_spend").fetchone(), (-40.0, 'Dinner'))
+        conn.close()
+
+    def test_add_shared_expense_rejects_invalid_entries(self):
+        setup_database(self.path)
+        conn = sqlite3.connect(self.path)
+        expense = {
+            'expense_date': '2026-04-02', 'description': 'Dinner', 'platform': None, 'total_cost': 100.0,
+            'paid_by': 'me', 'my_share': 40.0, 'participants': None, 'note': None,
+        }
+        for share, text in [(40.0, "SHR"), (40.0, "EO 30"), (150.0, "EO rest"), (0.0, "EO rest")]:
+            with self.subTest(share=share, text=text), self.assertRaises(ValueError):
+                add_shared_expense(conn, {**expense, 'my_share': share}, text)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM shared_expenses").fetchone()[0], 0)
         conn.close()
 
 

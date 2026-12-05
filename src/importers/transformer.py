@@ -9,30 +9,8 @@ from abc import ABC, abstractmethod
 from ..database.database import DATABASE_FULL_PATH
 from ..util.util import display_currency, print_categories, get_conversion_rate
 from ..util.allocations import parse_allocation_input
+from ..util.categories import CATEGORIES
 
-
-CATEGORIES = {
-    # Daily living
-    "R": "Rent",
-    "F": "Food",
-    "EO": "Eat Out",
-    "EX": "Exercise",
-    "TP": "Transport",
-    "ACT": "Activity",
-    "P": "Party",
-    "H": "Health",
-    "N": "Needs",
-    # Wants and travel
-    "W": "Wants",
-    "TRV": "Travel",
-    "ACC": "Accomodation",
-    # Earnings & Transfers
-    "INC": "Income",
-    "INV": "Investing",
-    "TRF": "Transfer",
-    # Ignore / Uncategorized
-    "OTH": "Other"
-}
 
 class BaseTransformer(ABC):
     def __init__(self, raw_table_name):
@@ -126,8 +104,8 @@ class BaseTransformer(ABC):
 
         cursor.executemany(
             """
-            INSERT INTO allocations (transaction_id, origin, kind, category, amount_nzd, effective_date, note)
-            VALUES (?, 'bank', 'own', ?, ?, ?, ?)
+            INSERT INTO allocations (transaction_id, category, amount_nzd, effective_date, note)
+            VALUES (?, ?, ?, ?, ?)
             """,
             [(transaction_id, a['category'], a['amount_nzd'], a['effective_date'], a['note']) for a in allocations]
         )
@@ -200,6 +178,14 @@ class WiseTransformer(BaseTransformer):
     def __init__(self):
         super().__init__("raw_wise")
 
+    @staticmethod
+    def total_source_amount(row):
+        """Amount that left the source balance: 'after fees' is the converted amount, so the fee is added back."""
+        fee = 0.0 if pd.isna(row['source_fee_amount']) else float(row['source_fee_amount'])
+        if fee and row['source_fee_currency'] != row['source_currency']:
+            raise ValueError(f"Wise source fee currency {row['source_fee_currency']} differs from source currency {row['source_currency']}")
+        return float(row['source_amount_after_fees']) + fee
+
     def transform_row(self, row):
         # Wise Date: 2026-04-03 13:07:47 -> 2026-04-03
         # This will give UTC date, which is fine for now
@@ -229,16 +215,16 @@ class WiseTransformer(BaseTransformer):
                 amount_nzd = 0
             else:
                 raise ValueError(f"Unconsidered Wise status: {row['status']} - {row['direction']}")
-        # Spending from NZD currency
+        # Spending from NZD currency (the source fee is charged on top of the amount after fees)
         elif row['direction'] == 'OUT' and row['source_currency'] == 'NZD':
-            amount_nzd = -float(row['source_amount_after_fees'])
+            amount_nzd = -self.total_source_amount(row)
         # Receiving into NZD currency
         elif row['direction'] == 'IN' and row['target_currency'] == 'NZD':
             amount_nzd = float(row['target_amount_after_fees'])
         # Spending from non-NZD currency
         elif row['direction'] == 'OUT':
             conversion_rate = get_conversion_rate(row['source_currency'], 'NZD', transaction_date)
-            amount_nzd = -float(row['source_amount_after_fees']) * conversion_rate
+            amount_nzd = -self.total_source_amount(row) * conversion_rate
         # Receiving into non-NZD currency
         elif row['direction'] == 'IN':
             conversion_rate = get_conversion_rate(row['target_currency'], 'NZD', transaction_date)
