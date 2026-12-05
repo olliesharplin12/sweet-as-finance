@@ -6,7 +6,7 @@ import unittest
 import pandas as pd
 
 from src.database.database import setup_database
-from src.importers.transformer import CATEGORIES, ANZDebitTransformer, WiseTransformer
+from src.importers.transformer import CATEGORIES, ANZCreditTransformer, ANZDebitTransformer, WiseTransformer
 from src.shared_expenses.shared_expenses import add_shared_expense
 from src.util.allocations import parse_allocation_input
 
@@ -17,9 +17,16 @@ def parse(text, total=-100.0, date='2026-04-02'):
 
 class ParseAllocationInputTests(unittest.TestCase):
     def test_single_category_defaults_to_transaction_date_and_full_amount(self):
-        self.assertEqual(parse("H"), [
-            {'category': 'Health', 'amount_nzd': -100.0, 'effective_date': '2026-04-02', 'note': None}
+        self.assertEqual(parse("F"), [
+            {'category': 'Food', 'amount_nzd': -100.0, 'effective_date': '2026-04-02', 'note': None}
         ])
+
+    def test_note_required_for_some_categories(self):
+        for text in ["H", "H 26/04/2026", "W - ", "EO 30, TRV rest", "SHR"]:
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "note is required"):
+                parse(text)
+        self.assertEqual(parse("H - physio")[0]['note'], 'physio')
+        self.assertEqual(parse("EO 30, TRV rest 05/05/2026 flights")[1]['note'], 'flights')
 
     def test_single_category_with_date_and_note(self):
         result = parse("h 26/04/2026 new, shoes")
@@ -30,9 +37,9 @@ class ParseAllocationInputTests(unittest.TestCase):
         self.assertEqual(parse("H - a note")[0]['effective_date'], '2026-04-02')
 
     def test_split_with_rest(self):
-        result = parse("EO 30, F 45.50, H rest")
+        result = parse("EO 30, F 45.50, OTH rest")
         self.assertEqual([a['amount_nzd'] for a in result], [-30.0, -45.5, -24.5])
-        self.assertEqual([a['category'] for a in result], ['Eat Out', 'Food', 'Health'])
+        self.assertEqual([a['category'] for a in result], ['Eat Out', 'Food', 'Other'])
 
     def test_split_without_rest_must_sum_to_total(self):
         self.assertEqual(sum(a['amount_nzd'] for a in parse("EO 60, F 40")), -100.0)
@@ -106,13 +113,23 @@ class DatabaseTests(unittest.TestCase):
         row['source_fee_amount'] = float('nan')
         self.assertAlmostEqual(WiseTransformer().transform_row(pd.Series(row))['amount_nzd'], -88.02)
 
+    def test_unprocessed_rows_are_returned_earliest_date_first(self):
+        setup_database(self.path)
+        conn = sqlite3.connect(self.path)
+        for row_hash, date in [('a', '02/12/2026'), ('b', '25/11/2026'), ('c', '01/12/2026'), ('d', '30/10/2026')]:
+            conn.execute("INSERT INTO raw_anz_debit (row_hash, date) VALUES (?, ?)", (row_hash, date))
+        rows = ANZDebitTransformer().get_unprocessed_rows(conn)
+        self.assertEqual(rows['row_hash'].tolist(), ['d', 'b', 'c', 'a'])
+        self.assertTrue(ANZCreditTransformer().get_unprocessed_rows(conn).empty)
+        conn.close()
+
     def test_shared_category_on_bank_transaction_is_excluded_from_spend(self):
         setup_database(self.path)
         conn = sqlite3.connect(self.path)
         data = {
             'source': 'ANZ_DEBIT', 'row_hash': 'h', 'amount_nzd': -100.0,
             'transaction_date': '2026-04-02', 'description': 'x', 'raw_json': '{}',
-            'allocations': parse("SHR"),
+            'allocations': parse("SHR - group dinner"),
         }
         ANZDebitTransformer().insert_into_unified(conn, data)
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM allocations").fetchone()[0], 1)

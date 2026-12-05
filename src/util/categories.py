@@ -1,3 +1,5 @@
+SHARED_CATEGORY = "Shared Expense"
+
 CATEGORIES = {
     # Daily living
     "R": "Rent",
@@ -19,9 +21,12 @@ CATEGORIES = {
     "TRF": "Transfer",
     # Money moved on behalf of shared expenses (paying a group bill, settling up with friends).
     # The real spending is recorded through the shared expenses entry instead.
-    "SHR": "Shared Expense",
+    "SHR": SHARED_CATEGORY,
     # Ignore / Uncategorized
     "OTH": "Other"
 }
 
-SHARED_CATEGORY = "Shared Expense"
+# Entering one of these categories requires a note
+NOTE_REQUIRED_CATEGORIES = {
+    "Wants", "Needs", "Activity", "Health", "Exercise", "Transport", "Travel", "Accomodation", SHARED_CATEGORY,
+}

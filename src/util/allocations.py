@@ -2,6 +2,7 @@ import re
 from datetime import datetime
 from decimal import Decimal
 
+from .categories import NOTE_REQUIRED_CATEGORIES
 from .util import is_valid_date
 
 AMOUNT_RE = re.compile(r'^\d+(\.\d{1,2})?$')
@@ -63,6 +64,12 @@ def parse_allocation_input(text, total, transaction_date, categories):
     segments = text.split(',') if is_split else [text]
     parts = [_parse_part(s, categories, transaction_date, is_split) for s in segments]
 
+    for part in parts:
+        if part['category'] in NOTE_REQUIRED_CATEGORIES and not part['note']:
+            raise ValueError(
+                f"A note is required for {part['category']}. Add it after the date, using - for the transaction date "
+                f"(e.g. \"H - bought socks\" or \"H 30 - bought socks, F rest\")."
+            )
     total_abs = abs(Decimal(str(total)))
     sign = -1 if total < 0 else 1
 

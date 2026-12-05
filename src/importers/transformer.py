@@ -13,17 +13,23 @@ from ..util.categories import CATEGORIES
 
 
 class BaseTransformer(ABC):
-    def __init__(self, raw_table_name):
+    def __init__(self, raw_table_name, date_column, date_format):
         self.raw_table_name = raw_table_name
+        # Raw dates are stored as text in the bank's own format, so sorting is done after loading
+        self.date_column = date_column
+        self.date_format = date_format
 
     def get_unprocessed_rows(self, conn):
-        """Finds rows in the raw table that aren't in the unified transactions table yet."""
+        """Finds rows in the raw table that aren't in the unified transactions table yet, earliest first."""
         query = f"""
             SELECT r.* FROM {self.raw_table_name} r
             LEFT JOIN transactions t ON r.row_hash = t.row_hash
             WHERE t.row_hash IS NULL
         """
-        return pd.read_sql_query(query, conn)
+        df = pd.read_sql_query(query, conn)
+        sort_dates = pd.to_datetime(df[self.date_column], format=self.date_format)
+        # Stable sort keeps the file order for rows on the same date
+        return df.iloc[sort_dates.argsort(kind='stable')].reset_index(drop=True)
 
     @abstractmethod
     def transform_row(self, row):
@@ -114,7 +120,7 @@ class BaseTransformer(ABC):
 
 class ANZDebitTransformer(BaseTransformer):
     def __init__(self):
-        super().__init__("raw_anz_debit")
+        super().__init__("raw_anz_debit", "date", "%d/%m/%Y")
 
     def generate_description(self, row):
         direction = "to" if row['amount'] < 0 else "from"
@@ -148,7 +154,7 @@ class ANZDebitTransformer(BaseTransformer):
 
 class ANZCreditTransformer(BaseTransformer):
     def __init__(self):
-        super().__init__("raw_anz_credit")
+        super().__init__("raw_anz_credit", "transaction_date", "%d/%m/%Y")
 
     def transform_row(self, row):
         # ANZ Credit Date: 25/03/2026 -> 2026-03-25
@@ -176,7 +182,7 @@ class ANZCreditTransformer(BaseTransformer):
 
 class WiseTransformer(BaseTransformer):
     def __init__(self):
-        super().__init__("raw_wise")
+        super().__init__("raw_wise", "created_on", "%Y-%m-%d %H:%M:%S")
 
     @staticmethod
     def total_source_amount(row):
